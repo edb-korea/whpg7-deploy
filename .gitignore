@@ -1,2 +1,5 @@
 # Ansible 실행 로그 (ansible.cfg log_path)
 ansible.log
+
+# AIDB MCP 사설 CA 키 / 인증서 (roles/whpg_aidb)
+tls/

@@ -1,0 +1,538 @@
+---
+# ======================================================
+# Role: whpg_aidb
+# AIDB extension 설치 + MCP 엔드포인트(edb-endpoints) 구성
+#   1. edb-whpg7-aidb RPM (coordinator / standby / segment 모든 노드, aidb_version 으로 버전 고정 / 업그레이드)
+#      외부 접속(aidb_mcp_host 가 loopback 이 아님)이면 TLS 인증서 (aidb_mcp_tls_self_signed: 사설 CA 로 발급)
+#   2. shared_preload_libraries 에 aidb 추가 (없을 때만)
+#   3. MCP GUC (edb.endpoints_mcp_*) 는 coordinator 에만 (--coordinatoronly, standby 포함)
+#   4. pg_hba: MCP 계정 scram-sha-256 규칙 (coordinator / standby)
+#   5. 재시작은 preload 변경 / MCP 최초 활성화 / aidb 패키지 업그레이드 때만, 그 밖의 GUC / pg_hba / 인증서 변경은 reload
+#   6. CREATE EXTENSION aidb CASCADE (+ pgfs) / ALTER EXTENSION aidb UPDATE, MCP 계정(superuser 또는 aidb_users),
+#      /health · /ready · tools/list 확인 (외부 주소로도 CA 검증 포함 확인)
+# 다시 실행해도 바뀐 것이 없으면 재시작하지 않는다.
+# ======================================================
+
+- name: MCP 주소 / TLS 구성 판단
+  ansible.builtin.set_fact:
+    _aidb_loopback: "{{ aidb_mcp_host in ['127.0.0.1', 'localhost', '::1'] }}"
+    _aidb_own_cert: "{{ aidb_mcp_tls_cert | length > 0 and aidb_mcp_tls_key | length > 0 }}"
+
+- name: TLS 인증서 경로
+  ansible.builtin.set_fact:
+    _aidb_tls_on: "{{ _aidb_own_cert or (not _aidb_loopback and aidb_mcp_tls_self_signed | bool) }}"
+    _aidb_tls_cert_path: "{{ aidb_mcp_tls_cert if _aidb_own_cert else (aidb_mcp_tls_dir ~ '/server.crt' if not _aidb_loopback and aidb_mcp_tls_self_signed | bool else '') }}"
+    _aidb_tls_key_path: "{{ aidb_mcp_tls_key if _aidb_own_cert else (aidb_mcp_tls_dir ~ '/server.key' if not _aidb_loopback and aidb_mcp_tls_self_signed | bool else '') }}"
+
+- name: MCP URL (서버 내부 확인용 / 외부 클라이언트용)
+  ansible.builtin.set_fact:
+    _aidb_local_url: >-
+      {{ ('https' if _aidb_tls_on | bool else 'http') ~ '://'
+         ~ ('127.0.0.1' if aidb_mcp_host in ['127.0.0.1', 'localhost', '0.0.0.0', '::', '::1'] else aidb_mcp_host)
+         ~ ':' ~ aidb_mcp_port }}
+    _aidb_external_url: >-
+      {{ ('https://' ~ (aidb_mcp_external_host | default(hostvars[coordinator_host].ansible_host, true)) ~ ':' ~ aidb_mcp_port ~ '/mcp')
+         if not _aidb_loopback else '' }}
+
+- name: AIDB 변수 확인
+  ansible.builtin.assert:
+    that:
+      - aidb_mcp_databases | difference(aidb_databases) | length == 0
+      - not (aidb_mcp_enabled | bool) or (aidb_mcp_password | default('') | length >= 12)
+      - _aidb_loopback or _aidb_tls_on
+      - aidb_mcp_superuser | type_debug == 'bool' or aidb_mcp_superuser | string | lower in ['true', 'false']
+    fail_msg: >-
+      aidb_mcp_databases 는 aidb_databases 안에 있어야 하고, aidb_mcp_password(vault_aidb_mcp_password, 12자 이상)가 필요하며,
+      aidb_mcp_host 가 loopback 이 아니면 aidb_mcp_tls_cert / aidb_mcp_tls_key 또는 aidb_mcp_tls_self_signed: true 가 필요합니다.
+    quiet: true
+  no_log: true
+  run_once: true
+
+# ==========================================
+# 1. RPM (모든 노드)
+# ==========================================
+- name: 설치된 AIDB 버전 (변경 전)
+  ansible.builtin.command: "rpm -q --qf '%{VERSION}-%{RELEASE}' {{ aidb_pkg }}"
+  register: _aidb_rpm_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# whpg_pkg_versions(증설 시 기존 호스트 버전) > aidb_version > 최신. 지정 버전이 설치본보다 높으면 dnf 가 업그레이드
+- name: AIDB RPM 설치 / 업그레이드
+  ansible.builtin.include_role:
+    name: rpm_install
+  vars:
+    rpm_pkg_name: "{{ aidb_pkg }}"
+    rpm_pkg_version: "{{ (whpg_pkg_versions | default({}))[aidb_pkg] | default(aidb_version) }}"
+
+- name: 설치된 AIDB 버전 (변경 후)
+  ansible.builtin.command: "rpm -q --qf '%{VERSION}-%{RELEASE}' {{ aidb_pkg }}"
+  register: _aidb_rpm_after
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# 처음 설치(변경 전 미설치)는 preload 추가로 재시작하므로, 이미 설치돼 있던 버전이 바뀐 경우만 업그레이드로 본다
+- name: AIDB 패키지 업그레이드 여부
+  ansible.builtin.set_fact:
+    _aidb_upgraded: "{{ _aidb_rpm_before.rc == 0 and _aidb_rpm_after.stdout != _aidb_rpm_before.stdout }}"
+
+- name: AIDB 버전 출력
+  ansible.builtin.debug:
+    msg: "{{ aidb_pkg }}: {{ _aidb_rpm_before.stdout if _aidb_rpm_before.rc == 0 else '(미설치)' }} → {{ _aidb_rpm_after.stdout }}"
+
+- name: edb-endpoints 바이너리 확인 (coordinator)
+  ansible.builtin.stat:
+    path: "{{ whpg_install_dir }}/bin/edb-endpoints"
+  register: _aidb_endpoints_bin
+  when: inventory_hostname == coordinator_host
+
+- name: edb-endpoints 바이너리 없음
+  ansible.builtin.fail:
+    msg: "{{ whpg_install_dir }}/bin/edb-endpoints 가 없습니다. {{ aidb_pkg }} 버전을 확인하세요 (MCP 엔드포인트는 AIDB 7 부터)."
+  when:
+    - inventory_hostname == coordinator_host
+    - aidb_mcp_enabled | bool
+    - not ansible_check_mode
+    - not _aidb_endpoints_bin.stat.exists
+
+# RPM 이 root 소유로 설치되므로 whpg_extensions 와 같이 소유권 정리
+- name: WHPG 설치 디렉토리 소유권 확인 ({{ whpg_real_install_dir }})
+  ansible.builtin.shell:
+    cmd: "find {{ whpg_real_install_dir }} ! -user {{ gpadmin_user }} -print -quit"
+  register: _aidb_owner
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: WHPG 설치 디렉토리 소유권 재정비 ({{ gpadmin_user }})
+  ansible.builtin.command:
+    cmd: "chown -R {{ gpadmin_user }}:{{ gpadmin_group }} {{ whpg_real_install_dir }}"
+  when: _aidb_owner.stdout | length > 0
+
+# ==========================================
+# 1-2. 외부 접속용 TLS 인증서 (aidb_mcp_tls_self_signed, 사용자 인증서를 주지 않았을 때)
+#   Controller 의 aidb_mcp_tls_local_dir 에 사설 CA 를 만들고 (CA 키는 Controller 에만), coordinator / standby 의
+#   주소(hostname, 사설 / 공인 IP, VIP, aidb_mcp_tls_extra_sans)를 SAN 으로 넣은 서버 인증서를 발급해 두 노드에 배포.
+#   SAN 목록이 바뀌면 서버 인증서만 다시 발급 (CA 는 유지되므로 클라이언트에 등록한 CA 는 그대로 사용).
+#   채팅 앱(클라이언트)은 ca.crt 를 신뢰해야 한다 (Node: NODE_EXTRA_CA_CERTS, Python: SSL_CERT_FILE 등).
+# ==========================================
+- name: 외부 접속용 TLS 인증서 (사설 CA)
+  when:
+    - aidb_mcp_enabled | bool
+    - _aidb_tls_on | bool
+    - not (_aidb_own_cert | bool)
+  block:
+    - name: 공인 IP 조회 (EC2 메타데이터, coordinator / standby)
+      ansible.builtin.shell:
+        cmd: |
+          t=$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)
+          [ -n "$t" ] || exit 0
+          ip=$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
+          case "$ip" in *[!0-9.]*|'') ;; *) echo "$ip" ;; esac
+      register: _aidb_public_ip
+      changed_when: false
+      check_mode: false
+      when: inventory_hostname in [coordinator_host, standby_coordinator_host | default('')]
+
+    - name: 인증서 SAN 목록
+      ansible.builtin.set_fact:
+        _aidb_san_dns: >-
+          {{ ([coordinator_host, standby_coordinator_host | default('')]
+              + [hostvars[coordinator_host].ansible_hostname | default(''), hostvars[standby_coordinator_host | default(coordinator_host)].ansible_hostname | default('')]
+              + ['localhost']
+              + (aidb_mcp_tls_extra_sans | reject('match', '^[0-9.:]+$') | list))
+             | select | unique | list }}
+        _aidb_san_ip: >-
+          {{ ([hostvars[coordinator_host].ansible_host, hostvars[standby_coordinator_host | default(coordinator_host)].ansible_host]
+              + [hostvars[coordinator_host]._aidb_public_ip.stdout | default(''), hostvars[standby_coordinator_host | default(coordinator_host)]._aidb_public_ip.stdout | default('')]
+              + ([coordinator_vip] if coordinator_ha_enabled | default(false) | bool else [])
+              + ['127.0.0.1']
+              + (aidb_mcp_tls_extra_sans | select('match', '^[0-9.:]+$') | list))
+             | select | unique | list }}
+      run_once: true
+
+    - name: Controller 에 사설 CA / 서버 인증서 발급 ({{ aidb_mcp_tls_local_dir }})
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$D"
+          cd "$D"
+          if [ ! -s ca.key ] || [ ! -s ca.crt ]; then
+            openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days {{ aidb_mcp_tls_ca_days }} \
+              -keyout ca.key -out ca.crt -subj "/CN=WHPG AIDB MCP CA ({{ coordinator_host }})" \
+              -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+            chmod 644 ca.crt
+            echo "CA CREATED"
+          fi
+          printf '%s\n' "$SANS" > san.txt.new
+          if [ ! -s server.crt ] || ! cmp -s san.txt san.txt.new \
+             || ! openssl verify -CAfile ca.crt server.crt >/dev/null 2>&1 \
+             || ! openssl x509 -in server.crt -noout -checkend $(( {{ aidb_mcp_tls_renew_days }} * 86400 )) >/dev/null; then
+            printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$SANS" > ext.cnf
+            openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN={{ coordinator_host }}" 2>/dev/null
+            openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 \
+              -days {{ aidb_mcp_tls_cert_days }} -extfile ext.cnf -out server.crt 2>/dev/null
+            rm -f server.csr ext.cnf
+            mv -f san.txt.new san.txt
+            echo "SERVER CERT CREATED"
+          else
+            rm -f san.txt.new
+          fi
+        executable: /bin/bash
+      environment:
+        D: "{{ aidb_mcp_tls_local_dir }}"
+        SANS: "{{ ((_aidb_san_dns | map('regex_replace', '^', 'DNS:') | list) + (_aidb_san_ip | map('regex_replace', '^', 'IP:') | list)) | join(',') }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      register: _aidb_tls_gen
+      changed_when: "'CREATED' in _aidb_tls_gen.stdout"
+
+    - name: 인증서 디렉토리 ({{ aidb_mcp_tls_dir }})
+      ansible.builtin.file:
+        path: "{{ aidb_mcp_tls_dir }}"
+        state: directory
+        owner: "{{ gpadmin_user }}"
+        group: "{{ gpadmin_group }}"
+        mode: "0700"
+      when: inventory_hostname in [coordinator_host, standby_coordinator_host | default('')]
+
+    - name: 서버 인증서 / 키 / CA 배포 (coordinator / standby)
+      ansible.builtin.copy:
+        src: "{{ aidb_mcp_tls_local_dir }}/{{ item.f }}"
+        dest: "{{ aidb_mcp_tls_dir }}/{{ item.f }}"
+        owner: "{{ gpadmin_user }}"
+        group: "{{ gpadmin_group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { f: server.crt, mode: "0644" }
+        - { f: server.key, mode: "0600" }
+        - { f: ca.crt,     mode: "0644" }
+      loop_control:
+        label: "{{ item.f }}"
+      register: _aidb_tls_copy
+      when: inventory_hostname in [coordinator_host, standby_coordinator_host | default('')]
+
+# ==========================================
+# 2~3. GUC (coordinator 에서 gpconfig)
+# ==========================================
+- name: AIDB / MCP GUC 구성 (coordinator)
+  when: inventory_hostname == coordinator_host
+  block:
+    - name: 현재 shared_preload_libraries / MCP 설정 조회
+      ansible.builtin.shell:
+        cmd: |
+          source {{ whpg_install_dir }}/greenplum_path.sh
+          psql -d postgres -AtF '|' -c "
+            SELECT current_setting('shared_preload_libraries'),
+                   coalesce(current_setting('edb.endpoints_mcp_enabled', true), ''),
+                   coalesce(current_setting('edb.endpoints_mcp_database', true), ''),
+                   coalesce(current_setting('edb.endpoints_mcp_host', true), ''),
+                   coalesce(current_setting('edb.endpoints_mcp_port', true), ''),
+                   coalesce(current_setting('edb.endpoints_mcp_tls_cert', true), ''),
+                   coalesce(current_setting('edb.endpoints_mcp_tls_key', true), '')"
+        executable: /bin/bash
+      become_user: "{{ gpadmin_user }}"
+      environment: "{{ whpg_env }}"
+      register: _aidb_cur
+      changed_when: false
+      check_mode: false
+
+    - name: 현재 값 정리
+      ansible.builtin.set_fact:
+        _aidb_preload: "{{ _aidb_cur.stdout.split('|')[0] | split(',') | map('trim') | select | list }}"
+        _aidb_mcp_cur:
+          enabled: "{{ _aidb_cur.stdout.split('|')[1] }}"
+          database: "{{ _aidb_cur.stdout.split('|')[2] }}"
+          host: "{{ _aidb_cur.stdout.split('|')[3] }}"
+          port: "{{ _aidb_cur.stdout.split('|')[4] }}"
+          tls_cert: "{{ _aidb_cur.stdout.split('|')[5] }}"
+          tls_key: "{{ _aidb_cur.stdout.split('|')[6] }}"
+
+    # 기존 목록 뒤에 aidb 만 추가 (whpg_extensions 가 다시 설정할 때도 카탈로그의 preload: aidb 로 유지됨)
+    - name: shared_preload_libraries 에 aidb 추가
+      ansible.builtin.shell:
+        cmd: |
+          source {{ whpg_install_dir }}/greenplum_path.sh
+          gpconfig -c shared_preload_libraries -v '{{ (_aidb_preload + ['aidb']) | join(",") }}' 2>&1
+        executable: /bin/bash
+      become_user: "{{ gpadmin_user }}"
+      environment: "{{ whpg_env }}"
+      register: _aidb_preload_set
+      when: "'aidb' not in _aidb_preload"
+
+    # 모두 coordinator 전용 (segment 에서 엔드포인트가 뜨지 않게). --skipvalidation 은 값을 그대로 기록하므로
+    # 작은따옴표로 감싼다 (postgresql.conf 에서 문자열 / on / 숫자 모두 유효)
+    - name: MCP 엔드포인트 GUC 설정 (--coordinatoronly)
+      ansible.builtin.shell:
+        cmd: |
+          source {{ whpg_install_dir }}/greenplum_path.sh
+          gpconfig -c {{ item.name }} -v "'{{ item.value }}'" --coordinatoronly --skipvalidation 2>&1
+        executable: /bin/bash
+      become_user: "{{ gpadmin_user }}"
+      environment: "{{ whpg_env }}"
+      loop:
+        - { name: edb.endpoints_mcp_enabled,  key: enabled,  value: "{{ 'on' if aidb_mcp_enabled | bool else 'off' }}" }
+        - { name: edb.endpoints_mcp_database, key: database, value: "{{ aidb_mcp_databases | join(',') }}" }
+        - { name: edb.endpoints_mcp_host,     key: host,     value: "{{ aidb_mcp_host }}" }
+        - { name: edb.endpoints_mcp_port,     key: port,     value: "{{ aidb_mcp_port | string }}" }
+        - { name: edb.endpoints_mcp_tls_cert, key: tls_cert, value: "{{ _aidb_tls_cert_path }}" }
+        - { name: edb.endpoints_mcp_tls_key,  key: tls_key,  value: "{{ _aidb_tls_key_path }}" }
+      loop_control:
+        label: "{{ item.name }}={{ item.value }}"
+      register: _aidb_guc_set
+      when: _aidb_mcp_cur[item.key] != item.value
+
+    - name: 재시작 / reload 필요 여부
+      ansible.builtin.set_fact:
+        # 업그레이드: preload 된 aidb.so / edb-endpoints 바이너리가 바뀌므로 재시작해야 새 버전이 로드됨
+        _aidb_need_restart: >-
+          {{ (_aidb_preload_set is changed)
+             or (aidb_mcp_enabled | bool and _aidb_mcp_cur.enabled != 'on')
+             or (groups['whpg_cluster'] | map('extract', hostvars, '_aidb_upgraded') | map('bool') | select | list | length > 0) }}
+        # 같은 경로의 인증서가 바뀌면 reload 로 다시 읽음
+        _aidb_need_reload: >-
+          {{ (_aidb_guc_set is changed)
+             or ([coordinator_host, standby_coordinator_host | default(coordinator_host)]
+                 | map('extract', hostvars, '_aidb_tls_copy') | select('defined') | select('changed') | list | length > 0) }}
+
+# ==========================================
+# 4. pg_hba (coordinator / standby): MCP 계정만 비밀번호 인증
+#    엔드포인트는 unix socket(unix_socket_directories 첫 항목)으로 접속하고, 없으면 127.0.0.1.
+#    맨 앞에 넣어야 기존 'local all all trust' / 'host all all 127.0.0.1/32 trust' 보다 먼저 매칭된다.
+# ==========================================
+- name: pg_hba.conf 에 MCP 계정 규칙 추가 (coordinator / standby)
+  ansible.builtin.blockinfile:
+    path: "{{ (standby_data_dir if inventory_hostname == standby_coordinator_host else coordinator_data_dir) }}/pg_hba.conf"
+    marker: "# {mark} ANSIBLE MANAGED: AIDB MCP"
+    insertbefore: BOF
+    block: |
+      local {{ aidb_mcp_databases | join(',') }} {{ aidb_mcp_user }} scram-sha-256
+      host  {{ aidb_mcp_databases | join(',') }} {{ aidb_mcp_user }} 127.0.0.1/32 scram-sha-256
+      host  {{ aidb_mcp_databases | join(',') }} {{ aidb_mcp_user }} ::1/128 scram-sha-256
+    owner: "{{ gpadmin_user }}"
+    group: "{{ gpadmin_group }}"
+  register: _aidb_hba
+  when:
+    - aidb_mcp_enabled | bool
+    - inventory_hostname in [coordinator_host, standby_coordinator_host | default('')]
+
+- name: pg_hba 변경 여부 (coordinator 기준)
+  ansible.builtin.set_fact:
+    _aidb_hba_changed: "{{ hostvars[coordinator_host]._aidb_hba is changed }}"
+  when: inventory_hostname == coordinator_host
+
+# ==========================================
+# 5. 재시작 또는 reload
+# ==========================================
+- name: WHPG 재시작 (aidb preload / MCP 최초 활성화 / aidb 업그레이드)
+  ansible.builtin.shell:
+    cmd: |
+      source {{ whpg_install_dir }}/greenplum_path.sh
+      gpstop -ar -M {{ aidb_restart_mode }} 2>&1
+    executable: /bin/bash
+  become_user: "{{ gpadmin_user }}"
+  environment: "{{ whpg_env }}"
+  when:
+    - inventory_hostname == coordinator_host
+    - _aidb_need_restart | bool
+
+- name: WHPG 설정 reload (GUC / pg_hba / 인증서)
+  ansible.builtin.shell:
+    cmd: |
+      source {{ whpg_install_dir }}/greenplum_path.sh
+      gpstop -u 2>&1
+    executable: /bin/bash
+  become_user: "{{ gpadmin_user }}"
+  environment: "{{ whpg_env }}"
+  when:
+    - inventory_hostname == coordinator_host
+    - not (_aidb_need_restart | bool)
+    - (_aidb_need_reload | bool) or (_aidb_hba_changed | bool)
+
+# ==========================================
+# 6. Extension / MCP 계정 / 확인 (coordinator)
+# ==========================================
+- name: AIDB extension / MCP 계정 (coordinator)
+  when: inventory_hostname == coordinator_host
+  block:
+    - name: CREATE EXTENSION aidb CASCADE{{ ' + pgfs' if install_pgfs | default(false) | bool else '' }} / ALTER EXTENSION aidb UPDATE
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          source {{ whpg_install_dir }}/greenplum_path.sh
+          q="SELECT coalesce(string_agg(extname || ' ' || extversion, ', ' ORDER BY extname), '') FROM pg_extension WHERE extname IN ('aidb', 'vector', 'pgfs')"
+          before=$(psql -d "{{ item }}" -v ON_ERROR_STOP=1 -Atc "$q")
+          psql -d "{{ item }}" -v ON_ERROR_STOP=1 -q -c "CREATE EXTENSION IF NOT EXISTS aidb CASCADE;"
+          psql -d "{{ item }}" -v ON_ERROR_STOP=1 -q -c "ALTER EXTENSION aidb UPDATE;"
+          {% if install_pgfs | default(false) | bool %}
+          psql -d "{{ item }}" -v ON_ERROR_STOP=1 -q -c "CREATE EXTENSION IF NOT EXISTS pgfs;"
+          {% endif %}
+          after=$(psql -d "{{ item }}" -v ON_ERROR_STOP=1 -Atc "$q")
+          [ "${before}" = "${after}" ] || echo "CHANGED: [${before}] -> [${after}]"
+          echo "${after}"
+        executable: /bin/bash
+      become_user: "{{ gpadmin_user }}"
+      environment: "{{ whpg_env }}"
+      loop: "{{ aidb_databases }}"
+      register: _aidb_ext
+      changed_when: "'CHANGED' in _aidb_ext.stdout"
+
+    # 비밀번호는 환경변수로 넘기고, 서버 로그에 남지 않게 이 세션에서 SQL 기록을 끈다
+    - name: MCP 계정 생성 / 비밀번호 / 권한 ({{ aidb_mcp_user }})
+      ansible.builtin.shell:
+        cmd: |
+          source {{ whpg_install_dir }}/greenplum_path.sh
+          psql -d "{{ aidb_mcp_databases | first }}" -v ON_ERROR_STOP=1 -At -v u="$AIDB_MCP_USER" -v pw="$AIDB_MCP_PASSWORD" <<'SQL'
+          SET log_statement = 'none';
+          SET log_min_duration_statement = -1;
+          SET password_encryption = 'scram-sha-256';
+          SELECT 'CREATED' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'u');
+          SELECT 'PRIVILEGE CHANGED' FROM pg_roles WHERE rolname = :'u' AND rolsuper <> {{ 'true' if aidb_mcp_superuser | bool else 'false' }};
+          SELECT format('CREATE ROLE %I LOGIN', :'u')
+           WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'u') \gexec
+          -- aidb_mcp_superuser: true → SUPERUSER (execute_sql 로 모든 작업 가능), false → NOSUPERUSER + aidb_mcp_roles
+          -- 비밀번호는 매번 다시 설정 (vault 값이 바뀌면 반영)
+          SELECT format('ALTER ROLE %I LOGIN {{ 'SUPERUSER' if aidb_mcp_superuser | bool else 'NOSUPERUSER' }} PASSWORD %L', :'u', :'pw') \gexec
+          {% for r in aidb_mcp_roles %}
+          SELECT format('GRANT %I TO %I', '{{ r }}', :'u')
+           WHERE NOT pg_has_role(:'u', '{{ r }}', 'MEMBER') \gexec
+          {% endfor %}
+          {% for d in aidb_mcp_databases %}
+          SELECT format('GRANT CONNECT ON DATABASE %I TO %I', '{{ d }}', :'u') \gexec
+          {% endfor %}
+          SQL
+        executable: /bin/bash
+      become_user: "{{ gpadmin_user }}"
+      environment: "{{ whpg_env | combine({'AIDB_MCP_USER': aidb_mcp_user, 'AIDB_MCP_PASSWORD': aidb_mcp_password}) }}"
+      register: _aidb_role
+      changed_when: "'CREATED' in _aidb_role.stdout or 'PRIVILEGE CHANGED' in _aidb_role.stdout"
+      no_log: true
+      when: aidb_mcp_enabled | bool
+
+    - name: MCP 계정 추가 GRANT (aidb_mcp_grants)
+      ansible.builtin.shell:
+        cmd: |
+          source {{ whpg_install_dir }}/greenplum_path.sh
+          {% for d in aidb_mcp_databases %}
+          psql -d "{{ d }}" -v ON_ERROR_STOP=1 -q <<'SQL'
+          {% for g in aidb_mcp_grants %}
+          {{ g }};
+          {% endfor %}
+          SQL
+          {% endfor %}
+        executable: /bin/bash
+      become_user: "{{ gpadmin_user }}"
+      environment: "{{ whpg_env }}"
+      when:
+        - aidb_mcp_enabled | bool
+        - aidb_mcp_grants | length > 0
+      changed_when: true
+
+    # uri 모듈은 ansible-core 2.14 + 대상 Python 3.12 조합에서 HTTPS 요청이 실패하므로 (HTTPSConnection cert_file) curl 사용
+    - name: MCP 엔드포인트 /health, /ready 확인
+      ansible.builtin.command:
+        argv: [curl, -sk, -m, "5", -o, /dev/null, -w, "%{http_code}", "{{ _aidb_local_url }}/{{ item }}"]
+      loop: [health, ready]
+      register: _aidb_health
+      retries: 20
+      delay: 3
+      until: _aidb_health.stdout == '200'
+      changed_when: false
+      when:
+        - aidb_mcp_enabled | bool
+        - not ansible_check_mode
+
+    # streamable HTTP: initialize (인증 없음) → 세션 ID → notifications/initialized → tools/list (Basic 인증)
+    - name: MCP tools/list 호출 ({{ aidb_mcp_user }})
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          url="{{ _aidb_local_url }}/mcp"
+          hdr=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ansible","version":"1"}}}'
+          sid=$(curl -sk -D - -o /dev/null "${hdr[@]}" -d "$init" "$url" \
+                | awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}' | tr -d '\r')
+          [ -n "$sid" ] || { echo "no mcp-session-id from $url"; exit 1; }
+          curl -sk -o /dev/null "${hdr[@]}" -H "mcp-session-id: $sid" \
+               -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$url"
+          # 비밀번호가 프로세스 목록에 보이지 않게 curl 설정(-K)을 stdin 으로 전달
+          printf 'user = "%s:%s"\n' "$AIDB_MCP_USER" "$AIDB_MCP_PASSWORD" \
+            | curl -sk -K - "${hdr[@]}" -H "mcp-session-id: $sid" \
+                   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$url" \
+            | sed -n 's/^data: //p' \
+            | python3 -c '
+          import json, sys
+          r = json.loads(sys.stdin.read() or "{}")
+          tools = r.get("result", {}).get("tools")
+          if tools is None:
+              print(r); sys.exit(1)
+          print("tools(%d): %s" % (len(tools), ", ".join(t["name"] for t in tools)))
+          '
+        executable: /bin/bash
+      environment:
+        AIDB_MCP_USER: "{{ aidb_mcp_user }}"
+        AIDB_MCP_PASSWORD: "{{ aidb_mcp_password }}"
+      register: _aidb_tools
+      changed_when: false
+      no_log: true
+      failed_when: false
+      when:
+        - aidb_mcp_enabled | bool
+        - not ansible_check_mode
+
+    # Controller 에서 외부 주소로 CA 검증까지 포함해 확인 (보안 그룹 / 방화벽이 막혀 있으면 경고만)
+    - name: 외부 주소 확인 (Controller → {{ _aidb_external_url | regex_replace("/mcp$", "/health") }}, CA 검증)
+      ansible.builtin.command:
+        argv:
+          - curl
+          - -sS
+          - -m
+          - "5"
+          - -o
+          - /dev/null
+          - -w
+          - "%{http_code}"
+          - "{{ '--cacert' if not (_aidb_own_cert | bool) else '-k' }}"
+          - "{{ aidb_mcp_tls_local_dir ~ '/ca.crt' if not (_aidb_own_cert | bool) else '-s' }}"
+          - "{{ _aidb_external_url | regex_replace('/mcp$', '/health') }}"
+      delegate_to: localhost
+      become: false
+      register: _aidb_ext_check
+      changed_when: false
+      failed_when: false
+      when:
+        - aidb_mcp_enabled | bool
+        - _aidb_external_url | length > 0
+        - not ansible_check_mode
+
+    - name: AIDB / MCP Summary
+      ansible.builtin.debug:
+        msg:
+          - "aidb 패키지: {{ groups['whpg_cluster'] | map('extract', hostvars, '_aidb_rpm_after') | map(attribute='stdout') | unique | list }}"
+          - "extension: {{ _aidb_ext.results | map(attribute='stdout_lines') | flatten | reject('match', '^CHANGED') | list }}"
+          - "MCP (서버 내부): {{ _aidb_local_url ~ '/mcp' if aidb_mcp_enabled | bool else 'disabled' }}"
+          - "MCP tools/list: {{ (_aidb_tools.stdout | default('')) if (_aidb_tools.rc | default(1)) == 0 else 'FAILED: ' ~ (_aidb_tools.stdout | default('')) ~ (_aidb_tools.stderr | default('')) }}"
+          - "계정: {{ aidb_mcp_user }} ({{ 'SUPERUSER' if aidb_mcp_superuser | bool else aidb_mcp_roles | join(',') }}), 비밀번호 vault_aidb_mcp_password, HTTP Basic 인증"
+          - >-
+            {{ ('외부 URL: ' ~ _aidb_external_url ~ ' (Controller 확인: HTTP ' ~ (_aidb_ext_check.stdout | default('?')) ~ ' ' ~ (_aidb_ext_check.stderr | default('')) ~ ')')
+               if _aidb_external_url | length > 0
+               else '원격 접속: ssh -L ' ~ aidb_mcp_port ~ ':127.0.0.1:' ~ aidb_mcp_port ~ ' ' ~ (ansible_user | default('ec2-user')) ~ '@' ~ ansible_host ~ ' 후 http://127.0.0.1:' ~ aidb_mcp_port ~ '/mcp' }}
+          - >-
+            {{ ('클라이언트가 신뢰할 CA: ' ~ aidb_mcp_tls_local_dir ~ '/ca.crt (서버: ' ~ aidb_mcp_tls_dir ~ '/ca.crt), Node 앱은 NODE_EXTRA_CA_CERTS=<ca.crt>')
+               if _aidb_tls_on | bool and not (_aidb_own_cert | bool) else '' }}
+          - >-
+            {{ '보안 그룹 / 방화벽에서 TCP ' ~ aidb_mcp_port ~ ' 를 채팅 앱 서버 IP 에만 허용하세요'
+               ~ (' (SUPERUSER 계정이므로 비밀번호를 가진 누구나 DB 와 gpadmin OS 권한까지 얻을 수 있음)' if aidb_mcp_superuser | bool else '')
+               if _aidb_external_url | length > 0 else '' }}
+
+    - name: MCP tools/list 실패 시 중단
+      ansible.builtin.fail:
+        msg: "MCP tools/list 호출 실패 (위 Summary 참고)"
+      when:
+        - aidb_mcp_enabled | bool
+        - not ansible_check_mode
+        - (_aidb_tools.rc | default(1)) != 0
