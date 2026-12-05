@@ -1,0 +1,12 @@
+---
+# AIDB extension + MCP 엔드포인트 (단독 실행)
+#   ansible-playbook playbooks/10_aidb.yml
+# 패키지 설치 → shared_preload_libraries 에 aidb → MCP GUC / pg_hba → (필요할 때만) 재시작
+# → CREATE EXTENSION aidb CASCADE → MCP 계정 → /health · tools/list 확인
+- name: AIDB / MCP 엔드포인트 구성
+  hosts: whpg_cluster
+  become: true
+  any_errors_fatal: true
+  roles:
+    - role: whpg_aidb
+      when: install_aidb | default(false) | bool

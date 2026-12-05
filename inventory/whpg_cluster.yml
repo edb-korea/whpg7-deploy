@@ -258,16 +258,17 @@ pxf_hdfs_port: 8020
 # ------------------------------------------
 # Optional Extension 플래그
 # ------------------------------------------
-install_postgis: false
-install_hll: false
-install_q3c: false
+install_postgis: true
+install_hll: true
+install_q3c: true
 install_pgsphere: false
-install_pgfs: false
-install_pgaa: false
+install_pgfs: true
+install_pgaa: true
 install_pgvector: true
-install_vectorplus: false           # pgvector 기반 ivfplus 인덱스 (install_pgvector 필요)
-install_utl_raw: false              # Oracle UTL_RAW 호환 (orafce extension 필요 - 레포에 없음)
+install_vectorplus: true           # pgvector 기반 ivfplus 인덱스 (install_pgvector 필요)
+install_utl_raw: true              # Oracle UTL_RAW 호환 (orafce extension 필요 - 레포에 없음)
 install_flowserver: true
+install_aidb: true                 # AIDB (AI 파이프라인 / 지식베이스 / MCP 엔드포인트). pgvector 필요, shared_preload_libraries 에 aidb
 
 # ------------------------------------------
 # Extension 카탈로그 (설치 + 업그레이드 playbook 공용)
@@ -306,7 +307,24 @@ whpg_extension_catalog:
   - { name: utl_raw,      pkg: "{{ whpg_ext_pkg_prefix }}-utl-raw",         enabled: "{{ install_utl_raw | bool }}", sql_ext: whpg_utl_raw, cascade: true }
   - { name: pgfs,         pkg: "{{ whpg_ext_pkg_prefix }}-pgfs",            enabled: "{{ install_pgfs | bool }}", sql_ext: pgfs }   # pgaa 가 requires (pgaa 보다 먼저 생성)
   - { name: pgaa,         pkg: "{{ whpg_ext_pkg_prefix }}-pgaa",            enabled: "{{ install_pgaa | bool }}", sql_ext: pgaa }
+  - { name: aidb,         pkg: "{{ whpg_ext_pkg_prefix }}-aidb",            enabled: "{{ install_aidb | bool }}", sql_ext: aidb, cascade: true, preload: aidb }   # CASCADE 로 vector 생성
   - { name: flowserver,   pkg: "whpg7-flow-server",                         enabled: "{{ install_flowserver | bool }}" }
+
+# ------------------------------------------
+# AIDB MCP 엔드포인트 (playbooks/10_aidb.yml, install_aidb 일 때. 전체 변수: roles/whpg_aidb/defaults/main.yml)
+#   coordinator 에서 edb-endpoints 실행. aidb_mcp_host 0.0.0.0 이면 외부 채팅 앱이 https://<coordinator>:8765/mcp 로 등록
+#   (TLS 필수: 사설 CA 로 인증서 발급, 클라이언트는 tls/aidb_mcp/ca.crt 신뢰). 127.0.0.1 이면 서버 내부 / SSH 터널만
+#   MCP 클라이언트는 aidb_mcp_user / aidb_mcp_password 로 HTTP Basic 인증 (pg_hba 에 이 계정만 scram-sha-256 추가)
+#   보안 그룹에서 TCP 8765 는 채팅 앱 서버 IP 에만 허용
+# ------------------------------------------
+aidb_version: "7.10.1"             # 비우면 레포 최신 (whpg-local 우선). 7.10.1 은 enterprisedb-staging_gpsupp 레포
+aidb_mcp_enabled: true
+aidb_mcp_host: 0.0.0.0             # 외부 접속 (127.0.0.1: 서버 내부만)
+aidb_mcp_port: 8765
+aidb_mcp_superuser: true           # true: SUPERUSER, false: aidb_users + aidb_mcp_grants
+aidb_mcp_user: aidb_mcp
+aidb_mcp_password: "{{ vault_aidb_mcp_password | default('') }}"   # vault.yml 에 12자 이상
+# aidb_mcp_tls_extra_sans: [mcp.example.com]   # 도메인으로 접속할 때
 
 # ------------------------------------------
 # FlowServer (playbooks/09_flowserver.yml, install_flowserver 일 때)

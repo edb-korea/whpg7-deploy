@@ -1,0 +1,53 @@
+---
+# whpg_aidb role 기본값 (playbooks/10_aidb.yml, site.yml Phase 10)
+# 참고: https://www.enterprisedb.com/docs/supported-open-source/warehousepg/extensions/additional/aidb/
+#       https://www.enterprisedb.com/docs/aidb/latest/mcp-endpoint/
+# 설치 여부 플래그(install_aidb, aidb_mcp_enabled)와 계정/DB 는 inventory/whpg_cluster.yml 에서 관리합니다.
+
+aidb_pkg: "{{ whpg_ext_pkg_prefix }}-aidb"
+# 설치 / 업그레이드할 버전 (예: "7.10.1"). 비우면 레포 최신 (레포 priority 가 높은 whpg-local 이 우선되므로
+# 다른 레포의 더 높은 버전은 버전을 지정해야 설치됨). 설치본보다 높으면 업그레이드 + 재시작 + ALTER EXTENSION UPDATE
+aidb_version: ""
+
+# CREATE EXTENSION aidb CASCADE 할 DB (CASCADE 로 vector 도 생성, pgfs 는 install_pgfs 일 때 함께 생성)
+aidb_databases:
+  - "{{ whpg_database }}"
+
+# ---------- MCP 엔드포인트 (edb-endpoints, coordinator 에서만 실행) ----------
+aidb_mcp_enabled: true
+# MCP 가 서비스할 DB (첫 번째가 /mcp, 나머지는 /mcp/<db>). aidb_databases 에 포함돼야 함
+aidb_mcp_databases: "{{ aidb_databases }}"
+# 127.0.0.1: 같은 서버에서만 접속 (원격은 SSH 터널). 0.0.0.0 / 특정 IP: 외부 채팅 앱에서 접속 (TLS 필수,
+# edb-endpoints 는 loopback 이 아닌 주소에서 평문 HTTP 를 열지 않음)
+aidb_mcp_host: 127.0.0.1
+aidb_mcp_port: 8765
+# 외부 클라이언트가 쓸 주소 (안내 / 확인용, 비우면 coordinator ansible_host)
+aidb_mcp_external_host: ""
+
+# TLS: 직접 발급받은 인증서를 쓰려면 coordinator / standby 의 경로를 지정 (두 노드에 같은 경로로 미리 배치)
+aidb_mcp_tls_cert: ""
+aidb_mcp_tls_key: ""
+# 위 경로가 비어 있고 외부 주소면 사설 CA 로 서버 인증서를 발급해 배포 (클라이언트는 ca.crt 를 신뢰해야 함)
+aidb_mcp_tls_self_signed: true
+aidb_mcp_tls_local_dir: "{{ inventory_dir }}/../tls/aidb_mcp"   # Controller: CA 키 / 인증서 보관 (git 제외)
+aidb_mcp_tls_dir: "{{ gpadmin_home }}/aidb_mcp_tls"              # coordinator / standby: server.crt / server.key / ca.crt
+aidb_mcp_tls_extra_sans: []        # 인증서에 추가할 DNS 이름 / IP (도메인, NLB 주소 등)
+aidb_mcp_tls_ca_days: 3650
+aidb_mcp_tls_cert_days: 825
+aidb_mcp_tls_renew_days: 30        # 만료가 이 일수 안으로 남으면 재발급
+
+# MCP 클라이언트가 HTTP Basic 으로 쓰는 DB 계정. trust/peer 로 들어온 연결은 엔드포인트가 거부하므로
+# pg_hba 에 이 계정만 scram-sha-256 규칙을 맨 위에 추가한다 (기존 'local all all trust' 보다 먼저 매칭)
+aidb_mcp_user: aidb_mcp
+# true: SUPERUSER (execute_sql 로 DDL / 모든 데이터 / COPY PROGRAM 등 모든 작업 가능, 외부 노출 시 보안 그룹으로 제한 필수)
+# false: NOSUPERUSER + aidb_mcp_roles (aidb_users) + aidb_mcp_grants 로 필요한 권한만
+aidb_mcp_superuser: true
+# aidb_mcp_password: "{{ vault_aidb_mcp_password }}"   # inventory/whpg_cluster.yml
+# aidb_users: AIDB 함수 / 에이전트 사용 (superuser 여도 부여). 데이터 테이블 권한은 aidb_mcp_grants 로 따로 부여
+aidb_mcp_roles:
+  - aidb_users
+# MCP 계정에 추가로 실행할 GRANT 문 (DB 별, 예: "GRANT SELECT ON ALL TABLES IN SCHEMA public TO aidb_mcp")
+aidb_mcp_grants: []
+
+# 재시작 방식 (shared_preload_libraries 변경 / MCP 최초 활성화 시에만 재시작)
+aidb_restart_mode: fast

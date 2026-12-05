@@ -26,6 +26,7 @@ whpg-ansible/
 │   ├── 07_wem.yml                     # Phase 7: WEM 1.4 (ClickHouse + Host Agent + otelcol, VIP 사용)
 │   ├── 08_diskquota.yml               # Phase 8: cluster 차원 diskquota (post 작업, soft 90% / hard 92%)
 │   ├── 09_flowserver.yml              # Phase 9: FlowServer (systemd 서비스 + 잡 제출, install_flowserver)
+│   ├── 10_aidb.yml                    # Phase 10: AIDB + MCP 엔드포인트 (install_aidb)
 │   └── ops/
 │       ├── status.yml                 # 클러스터 상태 확인
 │       ├── start.yml                  # 클러스터 시작
@@ -87,6 +88,9 @@ whpg-ansible/
     │   └── templates/
     │       ├── flowserver.service.j2
     │       └── submit_jobs.sh.j2
+    ├── whpg_aidb/                     # AIDB (preload, CREATE EXTENSION) + MCP 엔드포인트 (GUC, pg_hba, 계정, 확인)
+    │   ├── defaults/main.yml
+    │   └── tasks/main.yml
     ├── whpg_upgrade/                  # 패키지를 repo 최신 버전으로 업그레이드 (minor upgrade 문서 절차)
     │   ├── defaults/main.yml
     │   └── tasks/main.yml
@@ -228,6 +232,12 @@ ansible-playbook playbooks/07_wem.yml
 
 # Phase 8: cluster 차원 diskquota (post 작업, preload 추가 시 재시작)
 ansible-playbook playbooks/08_diskquota.yml
+
+# Phase 9: FlowServer
+ansible-playbook playbooks/09_flowserver.yml
+
+# Phase 10: AIDB + MCP 엔드포인트 (aidb preload 추가 / MCP 최초 활성화 시에만 재시작)
+ansible-playbook playbooks/10_aidb.yml
 ```
 
 ### 태그를 활용한 선택 실행
@@ -332,6 +342,7 @@ ansible-playbook playbooks/site.yml --check --diff
 | `install_vectorplus` | `edb-whpg7-vectorplus` | ivfplus 벡터 인덱스 (pgvector 필요) |
 | `install_utl_raw` | `edb-whpg7-utl-raw` | Oracle UTL_RAW 호환 (orafce 필요) |
 | `install_flowserver` | `whpg7-flow-server` | Kafka / RabbitMQ → WHPG 적재 (기본 true, 구성은 Phase 9) |
+| `install_aidb` | `edb-whpg7-aidb` | AI 파이프라인 / 지식베이스 / MCP 엔드포인트 (기본 true, preload `aidb`, MCP 는 Phase 10) |
 
 ---
 
@@ -627,6 +638,72 @@ vault_flowserver_db_password: "..."
   (`remove` 는 Kafka consumer group 도 삭제해 offset 이 초기화되므로 자동으로 하지 않음)
 - 확인: `flowcli list`, `flowcli monitor <잡>`, `systemctl status flowserver`
 - 전체 변수: `roles/flowserver/defaults/main.yml`
+
+---
+
+## AIDB + MCP 엔드포인트 (Phase 10, `playbooks/10_aidb.yml`)
+
+[AIDB](https://www.enterprisedb.com/docs/supported-open-source/warehousepg/extensions/additional/aidb/) 를 설치하고
+[MCP 엔드포인트](https://www.enterprisedb.com/docs/aidb/latest/mcp-endpoint/)(`edb-endpoints`)를 coordinator 에서 실행합니다.
+AI 에이전트(Claude 등)가 MCP 로 WHPG 에 SQL(`execute_sql`)과 AIDB 도구 / 에이전트를 호출할 수 있습니다.
+
+```bash
+ansible-playbook playbooks/10_aidb.yml
+```
+
+1. `edb-whpg7-aidb` RPM: 모든 노드 (`aidb_version` 으로 고정. 설치본보다 높으면 업그레이드 → 재시작 → `ALTER EXTENSION aidb UPDATE`)
+   - 외부 접속(`aidb_mcp_host` 가 loopback 이 아님)이면 TLS 인증서: Controller 의 `tls/aidb_mcp/` 에 사설 CA 를 만들고 coordinator / standby 주소(hostname, 사설 / 공인 IP, VIP)를 SAN 으로 넣은 서버 인증서를 두 노드의 `~gpadmin/aidb_mcp_tls/` 에 배포
+2. `shared_preload_libraries` 에 `aidb` 추가 (없을 때만)
+3. `edb.endpoints_mcp_*` GUC: `--coordinatoronly` (coordinator 와 standby, segment 에서는 실행 안 됨)
+4. `pg_hba.conf` 맨 앞에 MCP 계정(`aidb_mcp`) `scram-sha-256` 규칙 (coordinator / standby). 엔드포인트는 trust / peer 로 들어온 연결을 거부하므로 기존 `local all all trust` 보다 먼저 매칭돼야 함
+5. 재시작(`gpstop -ar -M fast`)은 preload 변경 / MCP 최초 활성화 / aidb 업그레이드 때만. 그 밖의 GUC / pg_hba / 인증서 변경은 reload
+6. `CREATE EXTENSION aidb CASCADE` (+ `pgfs`) / `ALTER EXTENSION aidb UPDATE` in `aidb_databases`(기본 `whpg_database`), MCP 계정(`aidb_mcp_superuser` 에 따라 SUPERUSER 또는 `aidb_users`), `/health` · `/ready` · `tools/list` 확인, Controller 에서 외부 URL 확인(CA 검증)
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `install_aidb` | `true` | AIDB 설치 (Phase 4 카탈로그 + Phase 10) |
+| `aidb_version` | `7.10.1` | 설치 / 업그레이드 버전 (비우면 레포 최신, `whpg-local` 레포가 우선) |
+| `aidb_mcp_enabled` | `true` | MCP 엔드포인트 |
+| `aidb_databases` | `[whpg_database]` | `CREATE EXTENSION aidb` 할 DB |
+| `aidb_mcp_databases` | `aidb_databases` | MCP 가 서비스할 DB (첫 번째 `/mcp`, 나머지 `/mcp/<db>`) |
+| `aidb_mcp_host` / `aidb_mcp_port` | `0.0.0.0` / `8765` | `0.0.0.0`: 외부 채팅 앱 접속 (TLS), `127.0.0.1`: 서버 내부 / SSH 터널만 |
+| `aidb_mcp_tls_self_signed` | `true` | 외부 주소이고 인증서를 주지 않으면 사설 CA 로 발급. `aidb_mcp_tls_cert` / `_key` 로 직접 발급한 인증서 사용 가능 |
+| `aidb_mcp_tls_extra_sans` | `[]` | 인증서에 추가할 도메인 / IP |
+| `aidb_mcp_user` | `aidb_mcp` | MCP HTTP Basic 계정, 비밀번호 `vault_aidb_mcp_password` (12자 이상) |
+| `aidb_mcp_superuser` | `true` | `true`: SUPERUSER, `false`: `aidb_users` + `aidb_mcp_grants` 만 |
+| `aidb_mcp_grants` | `[]` | MCP 계정에 줄 테이블 권한 (예: `GRANT SELECT ON ALL TABLES IN SCHEMA public TO aidb_mcp`) |
+
+외부 채팅 앱(LibreChat, Open WebUI, Claude Code 등)에 등록:
+
+- URL: `https://<coordinator IP>:8765/mcp` (streamable HTTP, 인증서 SAN 에 있는 주소만)
+- 헤더: `Authorization: Basic <base64("aidb_mcp:<비밀번호>")>`
+- CA: 사설 CA 이므로 앱 서버가 `tls/aidb_mcp/ca.crt` 를 신뢰해야 함
+  - Node 앱(LibreChat, Claude Code): `NODE_EXTRA_CA_CERTS=/path/ca.crt`
+  - Python 앱(Open WebUI): `SSL_CERT_FILE` 에 시스템 CA 번들 + `ca.crt` 를 합친 파일, 또는 OS 신뢰 저장소에 추가(`/etc/pki/ca-trust/source/anchors/` + `update-ca-trust`)
+- AWS 보안 그룹: TCP 8765 를 채팅 앱 서버 IP 에만 허용
+
+```yaml
+# LibreChat librechat.yaml
+mcpServers:
+  whpg-aidb:
+    type: streamable-http
+    url: https://10.0.3.8:8765/mcp
+    headers:
+      Authorization: "Basic ${WHPG_AIDB_MCP_BASIC}"   # .env: printf 'aidb_mcp:<비밀번호>' | base64
+```
+
+```bash
+# Claude Code
+NODE_EXTRA_CA_CERTS=tls/aidb_mcp/ca.crt claude mcp add --transport http whpg-aidb https://10.0.3.8:8765/mcp \
+  --header "Authorization: Basic $(printf 'aidb_mcp:<비밀번호>' | base64 -w0)"
+```
+
+> `aidb_mcp_superuser: true` 이면 비밀번호를 가진 누구나 `execute_sql` 로 모든 DB 작업과 `COPY ... PROGRAM`(gpadmin OS 명령)까지 할 수 있습니다.
+> 외부에 열 때는 보안 그룹을 좁게 두고, 필요한 권한만 주려면 `aidb_mcp_superuser: false` + `aidb_mcp_grants` 를 쓰세요.
+
+- 도구: `execute_sql`(계정 권한으로 실행) + AIDB 카탈로그 도구 + AIDB 에이전트. 데이터 접근 범위는 `aidb_mcp` 계정 권한으로 정해지므로 `aidb_mcp_grants` 로 필요한 만큼만 부여
+- 확인: `curl http://127.0.0.1:8765/health` (coordinator), `ps -ef | grep [e]db-endpoints`
+- OAuth 는 WHPG 에서 지원되지 않음 (Basic 인증만)
 
 ---
 
